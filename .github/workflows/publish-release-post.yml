@@ -1,0 +1,76 @@
+name: Publish release post
+
+on:
+  workflow_run:
+    workflows: ['Check release post']
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'Werkstattl/quick-dungeon-crawler-site' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/check-release-post.yml' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.actor.login == 'werkli' &&
+      github.event.workflow_run.head_repository.full_name == 'werkli/quick-dungeon-crawler-site' &&
+      startsWith(github.event.workflow_run.head_branch, 'blog/update-')
+    permissions:
+      contents: write
+      pull-requests: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # workflow_run's github.sha is from the default branch. Never check out
+      # the PR here, restore caches, consume artifacts or install dependencies.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Revalidate and fast-forward main to the tested SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO_ID: ${{ github.event.repository.node_id }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        shell: bash
+        run: |
+          pr=$(node scripts/verify-release-post.mjs)
+          gh api graphql -f query='
+            mutation($repo: ID!, $base: GitObjectID!, $head: GitObjectID!) {
+              updateRefs(input: {repositoryId: $repo, refUpdates: [
+                {name: "refs/heads/main", beforeOid: $base, afterOid: $head, force: false}
+              ]}) { clientMutationId }
+            }' -f repo="$REPO_ID" -f base="$GITHUB_SHA" -f head="$HEAD_SHA" |
+            jq -e '.errors == null and .data.updateRefs != null'
+
+          # GitHub may take a moment to mark the PR indirectly merged. Retry reads only.
+          for delay in 0 2 4 8 16; do
+            sleep "$delay"
+            if gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" |
+              jq -e --argjson pr "$pr" --arg head "$HEAD_SHA" \
+                '.number == $pr and .merged == true and .base.ref == "main" and
+                 .head.sha == $head and .merge_commit_sha == $head' &&
+              gh api "repos/$GITHUB_REPOSITORY/branches/main" |
+              jq -e --arg head "$HEAD_SHA" '.name == "main" and .commit.sha == $head'; then
+              exit 0
+            fi
+          done
+          echo '::error::Could not confirm the expected PR merge and main SHA.'
+          exit 1
+
+  # GITHUB_TOKEN pushes do not trigger the usual push workflow. Dispatch it
+  # explicitly, with a separate token that cannot modify repository contents.
+  deploy:
+    needs: publish
+    permissions:
+      actions: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Deploy main via the existing GitHub Pages workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/deploy.yml/dispatches" -f ref=main
